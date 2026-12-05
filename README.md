@@ -1,175 +1,224 @@
 # HashChainWallet
 
-`HashChainWallet` is a zero-dependency, single-slot smart contract wallet authenticated by a **reverse-consumed ECDSA key chain**. Instead of signing repeatedly with a single static private key, each transaction is signed by the cryptographic predecessor of the wallet's current tip address and advances the tip one step backward down the chain.
+A smart contract wallet that is opened by a chain of one-time ECDSA keys instead of one long-lived key, with the SDK that builds the chain and signs for it.
 
-Because every signing key is used at most once on-chain and the active tip's own private key is never authorized to sign, the scheme resists mempool front-running and limits key exposure per transaction while requiring only two `ecrecover` calls (~6,000 gas) on EVM chains.
+Every call the wallet makes is authorised by a key that is good for that one call and is never accepted again. The wallet stores a single address, and no public key of an unspent key is ever on-chain.
 
----
+> **Not audited.** The contract has had no third-party audit. Read [SECURITY.md](SECURITY.md) before it holds anything you would mind losing.
 
-## Cryptographic Specification
+## How it works
 
-### 1. Forward Chain Generation (Off-Chain)
+The owner builds a chain off-chain from a secret seed `pk[0]`:
 
-Choose a cryptographically secure 256-bit seed $\text{pk}_0 \in [1, N - 1]$, where $N$ is the `secp256k1` curve order:
-
-$$N = \texttt{0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141}$$
-
-For each step $i = 0, 1, \dots, L - 1$, compute the Ethereum address and derive the next private key by hashing the raw 20-byte address:
-
-$$\text{addr}_i = \text{Address}(\text{pk}_i \cdot G)$$
-
-$$\text{pk}_{i+1} = \text{uint256}\big(\text{keccak256}(\text{bytes20}(\text{addr}_i))\big) \bmod N$$
-
-If any $\text{pk}_{i+1} = 0$, abort and pick a new seed. Deploy the contract with the final tip $\text{currentTip} = \text{addr}_L$.
-
-### 2. Reverse Verification (On-Chain)
-
-Transactions consume keys in descending order: transaction $0$ is signed by $\text{pk}_{L-1}$, transaction $1$ by $\text{pk}_{L-2}$, down to $\text{pk}_0$.
-
-1. The caller submits an EIP-712 signature $(v, r, s)$ created by $\text{pk}_{i-1}$.
-2. The contract recovers $\text{signer} = \text{ecrecover}(\text{digest}, v, r, s)$, which equals $\text{addr}_{i-1}$.
-3. The contract hashes the raw 20-byte `signer` address to reconstruct $\text{pk}_i = \text{keccak256}(\text{abi.encodePacked}(\text{signer})) \bmod N$.
-4. The contract derives $\text{addr}_i$ from $\text{pk}_i$ on-chain and asserts $\text{addr}_i == \text{currentTip}$.
-5. State updates atomically before the external call: `currentTip = signer` ($\text{addr}_{i-1}$) and `nonce += 1`.
-
-### 3. On-Chain Address Derivation via `ecrecover`
-
-EVM lacks a native `secp256k1` scalar-multiplication precompile. `deriveAddress(uint256 pk)` computes $\text{Address}(k \cdot G)$ in a single `ecrecover` call by exploiting the ECDSA public-key recovery equation:
-
-$$Q = r^{-1}(sR - hG)$$
-
-Setting $h = 0$, $v = 27$, $r = G_x$ (so $R = G$), and $s = (k \cdot G_x) \bmod N$ reduces the formula to:
-
-$$Q = G_x^{-1} \cdot (k \cdot G_x \cdot G - 0) = k \cdot G$$
-
-The precompile returns the exact 20-byte Ethereum address corresponding to $k \cdot G$.
-
----
-
-## Smart Contract Reference (`HashChainWallet.sol`)
-
-* **Compiler:** Solidity `^0.8.24`
-* **Dependencies:** None
-
-### Storage Layout
-
-| Slot | Variable | Type | Size | Description |
-|---|---|---|---|---|
-| `0` | `currentTip` | `address` | 20 bytes | Active chain tip; next valid signer must hash-derive this address. |
-| `0` | `nonce` | `uint96` | 12 bytes | Strictly incrementing replay counter, packed with `currentTip`. |
-
-Packing both mutable fields into slot `0` limits state mutation to a single warm `SSTORE` per transaction.
-
-### Functions
-
-#### `constructor(address initialTip)`
-Initializes `currentTip` to `initialTip` ($\text{addr}_L$) and caches the EIP-712 domain separator for the deployment `block.chainid`. Reverts with `ZeroAddress()` if `initialTip == address(0)`.
-
-#### `receive() external payable`
-Accepts plain ETH transfers into the smart contract wallet.
-
-#### `execute(address to, uint256 value, bytes calldata data, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external returns (bytes memory result)`
-Verifies a predecessor signature over an `Execute` EIP-712 message, advances `currentTip` to the recovered signer, increments `nonce`, and performs a low-level `to.call{value: value}(data)`.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `to` | `address` | Target contract or recipient address. |
-| `value` | `uint256` | Wei amount to forward from the wallet balance. |
-| `data` | `bytes` | Calldata payload for `to`. |
-| `deadline` | `uint256` | Unix timestamp after which the signature expires. |
-| `v`, `r`, `s` | `uint8`, `bytes32`, `bytes32` | EIP-712 signature from $\text{pk}_{i-1}$ with low-$s$ canonical form. |
-
-#### `rotateTip(address newTip, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external`
-Replaces `currentTip` with the tip of a newly generated key chain and increments `nonce`. Must be signed by the predecessor of the current tip before the chain reaches index `0`. Reverts with `ZeroAddress()` if `newTip == address(0)`.
-
-#### `deriveAddress(uint256 pk) public pure returns (address)`
-Computes the Ethereum address for raw private key `pk` modulo `SECP256K1_N` via the `ecrecover` trick. Reverts with `ZeroPrivateKey()` if `pk % SECP256K1_N == 0`.
-
-#### `domainSeparator() public view returns (bytes32)`
-Returns the cached EIP-712 domain separator, or recomputes it dynamically if `block.chainid` changes after a hard fork.
-
-### EIP-712 Typed Data Schema
-
-* **Domain:** `{ name: "HashChainWallet", version: "1", chainId: block.chainid, verifyingContract: address(this) }`
-* **`Execute`:** `Execute(address to,uint256 value,bytes data,uint96 nonce,uint256 deadline)`
-* **`RotateTip`:** `RotateTip(address newTip,uint96 nonce,uint256 deadline)`
-
-### Events & Errors
-
-| Kind | Signature | Trigger |
-|---|---|---|
-| Event | `Executed(address indexed to, uint256 value, uint96 indexed nonce, address newTip)` | Emitted after a successful `execute` call. |
-| Event | `TipRotated(address indexed oldTip, address indexed newTip, uint96 indexed nonce)` | Emitted after a successful `rotateTip` call. |
-| Error | `ZeroAddress()` | `initialTip` or `newTip` is `address(0)`. |
-| Error | `ZeroPrivateKey()` | Derived key reduced modulo $N$ equals `0`. |
-| Error | `ExpiredDeadline()` | `block.timestamp` is greater than `deadline`. |
-| Error | `InvalidSignature()` | `v` is not `27`/`28`, `s` exceeds `SECP256K1_HALF_N`, or `ecrecover` returns `address(0)`. |
-| Error | `InvalidChainLink()` | `deriveAddress(keccak256(abi.encodePacked(signer)))` does not match `currentTip`. |
-| Error | `CallFailed(bytes reason)` | Downstream `to.call` returned `false`, forwarding revert bytes. |
-
----
-
-## Off-Chain SDK Reference (`hashChain.mjs`)
-
-* **Runtime:** Node.js 18+
-* **Dependency:** `ethers` v6 (`npm install ethers`)
-
-### `generateChain(length = 10_000, checkpointInterval = 1_000)`
-Generates a random seed $\text{pk}_0$, iterates `length` forward derivations, and records a checkpoint every `checkpointInterval` steps.
-
-* **Returns:** `{ length, checkpointInterval, tipAddress, checkpoints }`
-* **Storage:** `checkpoints` contains raw private keys and must be stored encrypted at rest (equivalent to a hardware/seed backup). Only `tipAddress` is public.
-
-### `getKeyAtIndex(chain, index)`
-Recomputes $\text{pk}_{\text{index}}$ in at most `checkpointInterval - 1` steps from the nearest preceding checkpoint. Throws `RangeError` if `index` is outside `[0, chain.length - 1]`.
-
-### `signExecute({ chain, chainId, walletAddress, to, value, data, nonce, deadline })`
-Computes `keyIndex = chain.length - 1 - Number(nonce)`, retrieves $\text{pk}_{\text{keyIndex}}$, and signs the EIP-712 `Execute` payload.
-
-* **Returns:** `{ keyIndex, signerAddress, v, r, s }`
-
-### End-to-End Usage
-
-```javascript
-import { ethers } from "ethers";
-import { generateChain, signExecute } from "./hashChain.mjs";
-
-// 1. Generate a 10,000-tx chain and encrypt/store `chain.checkpoints`
-const chain = generateChain(10_000, 1_000);
-
-// 2. Deploy HashChainWallet(chain.tipAddress) and fund the wallet contract
-const wallet = new ethers.Contract(walletAddress, ABI, relayerSigner);
-
-// 3. Sign transaction off-chain using the predecessor key for current on-chain nonce
-const nonce = await wallet.nonce();
-const deadline = BigInt(Math.floor(Date.now() / 1000) + 600);
-
-const { v, r, s } = await signExecute({
-  chain,
-  chainId: 1n,
-  walletAddress,
-  to: recipient,
-  value: ethers.parseEther("0.1"),
-  data: "0x",
-  nonce,
-  deadline,
-});
-
-// 4. Any relayer can submit the signed transaction on-chain
-await wallet.execute(recipient, ethers.parseEther("0.1"), "0x", deadline, v, r, s);
+```
+addr[i]   = address(pk[i])
+pk[i + 1] = keccak256(bytes20(addr[i])) mod N        N = order of secp256k1
 ```
 
----
+The wallet is deployed holding `addr[L]`, the tip of a chain of length `L`. Keys are spent backward: the call for nonce 0 is signed by `pk[L - 1]`, the next by `pk[L - 2]`, down to `pk[0]`.
 
-## Security Model & Operational Guidelines
+The wallet accepts an [EIP-712](https://eips.ethereum.org/EIPS/eip-712) signature when the recovered signer's address hashes to the private key of its current tip. It then makes the signer the new tip. Going up the chain is one hash, so the check is cheap. Going down means inverting `keccak256` and a public key derivation, so a signature tells nobody how to make the next one.
 
-* **Mempool front-running safety:** Observing a pending transaction lets an attacker recover `signer` ($\text{addr}_{i-1}$) and immediately compute $\text{pk}_i$. Because the contract only accepts signatures from $\text{pk}_{i-1}$ to advance past $\text{addr}_i$, knowing $\text{pk}_i$ grants zero authority over the wallet. Forging a competing transaction requires $\text{pk}_{i-1}$, which remains hidden until $\text{addr}_{i-2}$ is revealed in the next transaction.
-* **Never fund chain EOA addresses:** Every time transaction $k$ executes, $\text{addr}_{i-1}$ is published on-chain, publicly revealing $\text{pk}_i$. Any ETH or tokens held directly at $\text{addr}_i$ on any EVM network can be swept immediately. Keep all funds inside the `HashChainWallet` contract.
-* **256-bit key strengthening:** Hashing the 20-byte address via `keccak256` maps the 160-bit address space uniformly into 256 bits before reducing modulo $N$. Using raw `uint160(signer)` directly as a private key would weaken discrete-log security from $\sim 2^{128}$ to $\sim 2^{80}$ via Pollard's Kangaroo algorithm.
-* **Exact byte-packing requirement:** Both Solidity (`abi.encodePacked(signer)`) and JavaScript (`solidityPackedKeccak256(["address"], [addr])`) must hash the unpadded 20-byte address. Switching either side to ABI-padded 32-byte encoding breaks chain verification.
-* **Signature malleability & replay protection:** `_verifyChainSignature` enforces EIP-2 low-$s$ ($s \le \text{SECP256K1\_HALF\_N}$), strict $v$ values (`27` or `28`), `deadline`, `nonce`, `block.chainid`, and `address(this)`. `deriveAddress` deliberately skips the low-$s$ check because $(k \cdot G_x) \bmod N$ falls in the upper half of $N$ roughly 50% of the time.
-* **Chain rotation & offset tracking:** Reserve index `0` ($\text{pk}_0$) to call `rotateTip(newChain.tipAddress, ...)` before exhausting a chain. After rotating at wallet nonce `chainOffset`, compute subsequent signing indices as:
+The wallet has no elliptic curve multiplication to call, so it turns a private key into an address with one `ecrecover` call: with message hash 0, `r = Gx` and `s = k * Gx mod N`, the precompile returns the address of `k * G`.
 
-$$\text{keyIndex} = \text{newChain.length} - 1 - (\text{nonce} - \text{chainOffset})$$
+Anyone may relay a signature. The wallet never looks at `msg.sender`.
 
-* **Gas overhead:** Verification adds roughly 6,000 gas (two `ecrecover` precompile calls at 3,000 gas each) plus hashing and one warm slot update (`currentTip` + `nonce`), keeping total auth overhead under ~12,000 gas above the inner call.
+## The four rules
+
+A signature publishes its signer's address, and with it every key above that one in the chain. The wallet cannot enforce what follows from that, so the owner must. Breaking any of these loses the wallet.
+
+| Rule                                                                                      | Why                                                                                                                                           | What the SDK does about it                                                                         |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| **One chain, one wallet, one network.**                                                   | A second wallet on the same chain is open to anyone once the first has moved two steps past it. A wallet on another network counts.           | Chains are bound to a chain id and refuse to sign for any other.                                   |
+| **One call at a time.** Sign for nonce `k + 1` only once the call for nonce `k` is final. | The second signature publishes the key that signed the first. If a reorg drops the first call, whoever holds that key spends from the wallet. | `finalitySigner` reads the nonce from the network and signs only when every earlier call is final. |
+| **Keep nothing at the chain's own addresses.**                                            | Their private keys become public.                                                                                                             | Nothing. Send funds to the wallet contract only.                                                   |
+| **Spend the last key, `pk[0]`, on `rotateTip`.**                                          | Nothing hashes to the seed. After any other use of `pk[0]` no signer is left and the wallet is locked for good.                               | `signExecute` and `signExecuteBatch` refuse the last key unless told `allowFinalKey: true`.        |
+
+Two more things cannot be checked on-chain: the tip a wallet is deployed with, and the tip it is rotated to. A wallet holding an address that no chain of yours leads to can never be spent from. `verifyChain` walks a chain end to end, and `signRotate` runs it on the new chain before signing.
+
+## Quick start
+
+Node.js 22.10 or later.
+
+```bash
+git clone https://github.com/pr0toshi/hashwallet.git
+cd hashwallet
+npm ci
+npm run check        # formatting, types and every test
+```
+
+### 1. Create a chain
+
+```bash
+npm run chain:new -- --chain-id 1 --out treasury.keystore.json
+```
+
+This generates a chain of 10,000 keys bound to chain id 1, encrypts it under a password you type (scrypt, then AES-256-GCM), and prints the tip address. The keystore is the only copy of the keys. Back it up, and keep the password somewhere else, before the wallet holds anything.
+
+### 2. Deploy the wallet
+
+```bash
+npx hardhat keystore set HASHWALLET_RPC_URL        # or export it
+npx hardhat keystore set HASHWALLET_DEPLOYER_KEY   # any funded account: it gets no rights over the wallet
+
+HASHWALLET_KEYSTORE=treasury.keystore.json npm run deploy -- --network target
+```
+
+The script reads the tip and the chain id from the public part of the keystore, with no password, and refuses a keystore made for another network. Without `--network` it deploys to a throwaway in-process chain, which is a dry run. It prints the command that verifies the source on a block explorer.
+
+Deployment costs about 1.03M gas.
+
+### 3. Sign and send
+
+```bash
+npm install github:pr0toshi/hashwallet ethers
+```
+
+```js
+import { readFile } from "node:fs/promises";
+import { ethers } from "ethers";
+import { HASH_CHAIN_WALLET_ABI, decryptChain, verifyChain, finalitySigner, waitForFinality } from "hashwallet";
+
+const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
+const relayer = new ethers.Wallet(process.env.RELAYER_KEY, provider); // pays gas, has no rights
+const walletAddress = "0x...";
+
+const chain = verifyChain(await decryptChain(await readFile("treasury.keystore.json", "utf8"), password));
+const wallet = new ethers.Contract(walletAddress, HASH_CHAIN_WALLET_ABI, relayer);
+const signer = finalitySigner({ chain, provider, walletAddress });
+
+// One payment. The signer reads the nonce itself and refuses if an earlier call is not final.
+const deadline = BigInt(Math.floor(Date.now() / 1000) + 600);
+const sig = await signer.signExecute({ to: recipient, value: ethers.parseEther("0.1"), deadline });
+await wallet.execute(recipient, ethers.parseEther("0.1"), "0x", 0n, deadline, sig.v, sig.r, sig.s);
+
+// Wait for it to be final before signing anything else: about 13 minutes on Ethereum.
+await waitForFinality({ provider, walletAddress, nonce: sig.nonce });
+
+// Several steps in one signature, all or nothing. `minGas` is the least gas the wallet must
+// have left when it starts on them, whoever relays the signature.
+const minGas = 400_000n;
+const batch = await signer.signExecuteBatch({
+  calls: [
+    { to: token, data: erc20.encodeFunctionData("approve", [router, amount]) },
+    { to: router, data: swapCalldata },
+  ],
+  minGas,
+  deadline,
+});
+await wallet.executeBatch(batch.calls, minGas, deadline, batch.v, batch.r, batch.s);
+```
+
+The fourth argument of `execute`, and the second of `executeBatch`, is that gas floor. `0n` sets none, which is right for a plain transfer. See [the gas floor](#the-gas-floor) for when to set one.
+
+### 4. Rotate before the chain runs out
+
+```js
+import { writeFile } from "node:fs/promises";
+import { generateChain, encryptChain } from "hashwallet";
+
+const newChain = generateChain(10_000, 1_000, 1n);
+const rotation = await signer.signRotate({ newChain, deadline });
+
+// Store the new chain before the rotation is sent. After it, this is the only chain that signs.
+await writeFile("treasury-2.keystore.json", JSON.stringify(await encryptChain(rotation.nextChain, password)));
+await wallet.rotateTip(rotation.newTip, deadline, rotation.v, rotation.r, rotation.s);
+```
+
+`signRotate` walks both chains first, to prove that the new one leads to its tip and shares no key with the old one. That takes several seconds for chains of 10,000 keys. `rotation.nextChain` is the new chain carrying the nonce at which it takes over. Make the next `finalitySigner` from it.
+
+## The contract
+
+[`contracts/HashChainWallet.sol`](contracts/HashChainWallet.sol): Solidity 0.8.38, no dependencies, one storage slot (`currentTip` and `nonce` packed together). It is not upgradeable and has no owner, no admin and no `delegatecall`.
+
+| Function                                                | What it does                                                                                            |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `execute(to, value, data, minGas, deadline, v, r, s)`   | Runs one call for a chain signature. Returns what the call returned.                                    |
+| `executeBatch(calls, minGas, deadline, v, r, s)`        | Runs several calls in order for one signature and one key. All or nothing.                              |
+| `rotateTip(newTip, deadline, v, r, s)`                  | Moves the wallet onto a fresh chain.                                                                    |
+| `currentTip()`, `nonce()`                               | The wallet's state.                                                                                     |
+| `deriveAddress(pk)`                                     | Address of a private key, by the `ecrecover` construction above.                                        |
+| `domainSeparator()`, `eip712Domain()`                   | The EIP-712 domain ([ERC-5267](https://eips.ethereum.org/EIPS/eip-5267)). Follows `block.chainid`.      |
+| `supportsInterface`, `onERC721Received`, `onERC1155...` | Lets the wallet receive ERC-721 and ERC-1155 tokens sent safely. Plain ETH arrives through `receive()`. |
+
+What to know about its behavior:
+
+- **A failed call spends nothing.** If the call reverts, or any call of a batch does, the whole transaction reverts. No key is spent and the signature stays valid until its `deadline`, so keep deadlines short.
+- **The owner sets a gas floor.** `minGas` is signed with the call. With less gas than that left when the wallet makes the call, it reverts with `InsufficientGas()`. See [the gas floor](#the-gas-floor).
+- **The wallet never calls itself.** `execute` and `executeBatch` revert with `SelfCall()` when a target is the wallet.
+- **Signatures are bound** to the wallet's address, the chain id, the nonce and a deadline. High-`s` signatures and `v` other than 27 or 28 are rejected.
+- **The constructor checks the network.** It reverts with `UnsupportedEcrecover()` on a network whose `ecrecover` precompile does not behave as Ethereum's does.
+
+Signed messages:
+
+```
+EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)    name "HashChainWallet", version "1"
+
+Execute(address to,uint256 value,bytes data,uint256 minGas,uint96 nonce,uint256 deadline)
+ExecuteBatch(Call[] calls,uint256 minGas,uint96 nonce,uint256 deadline)Call(address to,uint256 value,bytes data)
+RotateTip(address newTip,uint96 nonce,uint256 deadline)
+```
+
+Gas, measured by the test suite on the production build:
+
+| Operation                       | Gas       |
+| ------------------------------- | --------- |
+| Deployment                      | 1,032,581 |
+| `execute`, an ETH transfer      | 48,817    |
+| `executeBatch`, three transfers | 72,460    |
+| `rotateTip`                     | 37,787    |
+
+### The gas floor
+
+Whoever relays a signature chooses how much gas the transaction gets, and a signature waiting in the mempool can be relayed by anyone. A call that runs out of gas reverts the whole transaction and spends nothing. But some contracts survive running out of gas inside themselves: they make an inner call, catch its failure and carry on down a fallback path. Given too little gas, such a contract returns normally having done something the owner did not ask for, and the signature is spent on it.
+
+`minGas` is the owner's answer. It is part of the signed message, and the wallet reverts unless at least that much gas is left when it makes the call, or the first call of a batch. A relayer can give more and never less.
+
+- Leave it at 0 for transfers and for targets that either do the job or revert.
+- Otherwise set it to the gas the calls need plus a margin: a call passes on at most 63/64 of the gas it has, at every level of nesting. Measure the need with plenty of gas. `eth_estimateGas` looks for the least gas that does not revert, which for such a target can be the cost of the fallback path.
+- A relayer needs to know nothing about it. Gas estimation for the wallet's transaction lands above the floor by itself.
+
+The build is pinned in [`hardhat.config.js`](hardhat.config.js): solc 0.8.38, IR pipeline, 200 optimizer runs, EVM version `paris`, so the bytecode holds no `PUSH0`, `MCOPY` or transient storage and deploys on networks behind Ethereum's latest fork.
+
+## The SDK
+
+[`src/hashChain.mjs`](src/hashChain.mjs): one ES module on ethers v6, for Node.js and browsers, with types in [`src/hashChain.d.mts`](src/hashChain.d.mts). Each function is documented where it is defined.
+
+| Export                                                                          | Use                                                                                                    |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `generateChain(length, checkpointInterval, chainId)`                            | A chain from a fresh random seed.                                                                      |
+| `generateMasterSeed()`, `deriveChain({ masterSeed, chainId, salt })`            | Chains for many wallets and networks from one master seed. A new `salt` for every wallet and rotation. |
+| `verifyChain(chain)`                                                            | Proves a chain record leads from its seed to its tip. Run it on anything restored from a backup.       |
+| `encryptChain(chain, password)`, `decryptChain(keystore, password)`             | The keystore: scrypt and AES-256-GCM, with the public fields authenticated.                            |
+| `finalitySigner({ chain, provider, walletAddress, finality })`                  | The signer to use. Reads the nonce, enforces finality, checks the chain against the wallet's tip.      |
+| `waitForFinality({ provider, walletAddress, nonce })`                           | Resolves once the call for `nonce` is final.                                                           |
+| `signExecute`, `signExecuteBatch`, `signRotate`                                 | The bare signers. They check no chain state: for callers that establish finality some other way.       |
+| `getKeyAtIndex`, `signingIndex`, `stepForward`, `deriveAddress`                 | Chain arithmetic.                                                                                      |
+| `HASH_CHAIN_WALLET_ABI`, `EXECUTE_TYPES`, `EXECUTE_BATCH_TYPES`, `ROTATE_TYPES` | The wallet's ABI and EIP-712 types.                                                                    |
+
+A chain record holds private keys at every `checkpointInterval`-th index, the seed among them, and signs for any index in at most `checkpointInterval - 1` hashes. It is plain JSON. Never store one unencrypted.
+
+`finality` is `"finalized"` by default, which waits for the node's finalized block. On a network without one, pass `{ confirmations: n }`. The signer is only as honest as the node it asks: point it at one you trust.
+
+## Development
+
+```bash
+npm test                 # everything below except the deep run
+npm run test:sdk         # src/hashChain.mjs alone, with node:test
+npm run test:solidity    # the contract: unit, fuzz (2,000 runs) and invariant tests
+npm run test:e2e         # the contract driven by the SDK on a local chain
+npm run test:scripts     # scripts/new-chain.js and scripts/deploy.js, run as an operator runs them
+npm run test:deep        # fuzz at 200,000 runs and a longer invariant campaign
+npm run coverage
+npm run typecheck        # src/hashChain.d.mts against test/types/usage.mts
+npm run format           # prettier, for JavaScript and Solidity
+npm run build            # the production build
+```
+
+The key chain and the EIP-712 hashing are implemented three times, in the contract, in the SDK and in [`test/solidity/ChainSigner.sol`](test/solidity/ChainSigner.sol), and the tests hold each against the others. The tests under "what the wallet cannot protect against" and `test_Limit_*` show each of the four rules being broken and the wallet being emptied or locked: they are the threat model in executable form.
+
+CI runs `npm run check` on Node.js 22 and 24 for every push and pull request, and the deep run weekly.
+
+## License
+
+[MIT](LICENSE)
