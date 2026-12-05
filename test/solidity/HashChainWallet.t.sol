@@ -17,6 +17,14 @@ contract HashChainWalletTest is Test, ChainSigner {
     uint256[] private keys;
     address private recipient;
 
+    /// @dev A call to a target that does its work in an inner call and settles for less when
+    ///      that call fails, the gas the work takes, and a floor that leaves room for it: two
+    ///      levels of the 63/64 rule and the cost of the calls themselves.
+    uint256 private constant WORK_ROUNDS = 2000;
+    bytes private workCall = abi.encodeCall(MockTarget.workOrGiveUp, (WORK_ROUNDS));
+    uint256 private workGas;
+    uint256 private workFloor;
+
     function setUp() public {
         vm.warp(1_800_000_000);
         keys = buildChain(uint256(keccak256("hash chain test seed")) % N, LENGTH);
@@ -24,6 +32,11 @@ contract HashChainWalletTest is Test, ChainSigner {
         target = new MockTarget();
         recipient = makeAddr("recipient");
         vm.deal(address(wallet), 100 ether);
+
+        uint256 before = gasleft();
+        target.work(WORK_ROUNDS);
+        workGas = before - gasleft();
+        workFloor = workGas + workGas / 16 + 10_000;
     }
 
     // ------------------------------------------------------------------ helpers
@@ -374,20 +387,8 @@ contract HashChainWalletTest is Test, ChainSigner {
         assertEq(recipient.balance, 1);
     }
 
-    /// @dev A call to a target that does its work in an inner call and settles for less when
-    ///      that call fails, with the gas the work takes and a floor that leaves room for it:
-    ///      two levels of the 63/64 rule and the cost of the calls themselves.
-    function _workOrGiveUp() private view returns (bytes memory data, uint256 workGas, uint256 floor) {
-        uint256 rounds = 2000;
-        data = abi.encodeCall(MockTarget.workOrGiveUp, (rounds));
-        uint256 before = gasleft();
-        target.work(rounds);
-        workGas = before - gasleft();
-        floor = workGas + workGas / 16 + 10_000;
-    }
-
     function test_Limit_WithoutAFloorARelayerCanStarveTheCallIntoItsFallbackPath() public {
-        (bytes memory data, uint256 workGas, ) = _workOrGiveUp();
+        bytes memory data = workCall;
         Signed memory sig = _signExecute(_nextKey(), address(target), 0, data);
 
         // The relayer sends just too little for the work. The inner call runs out of gas, the
@@ -407,7 +408,8 @@ contract HashChainWalletTest is Test, ChainSigner {
     }
 
     function test_Execute_MinGasStopsARelayerStarvingTheCall() public {
-        (bytes memory data, uint256 workGas, uint256 floor) = _workOrGiveUp();
+        bytes memory data = workCall;
+        uint256 floor = workFloor;
         Signed memory sig = _signExecute(_nextKey(), address(target), 0, data, floor);
 
         // The gas that starved the call in the test above.
@@ -431,7 +433,8 @@ contract HashChainWalletTest is Test, ChainSigner {
     }
 
     function testFuzz_Execute_NoGasStarvesAFlooredCall(uint256 gasGiven) public {
-        (bytes memory data, , uint256 floor) = _workOrGiveUp();
+        bytes memory data = workCall;
+        uint256 floor = workFloor;
         Signed memory sig = _signExecute(_nextKey(), address(target), 0, data, floor);
         gasGiven = bound(gasGiven, 30_000, 4 * floor);
 
