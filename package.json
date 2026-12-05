@@ -1,0 +1,20 @@
+{
+  "name": "hashchain",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Off-chain SDK for contracts/HashChainWallet.sol",
+  "type": "module",
+  "main": "hashChain.mjs",
+  "exports": "./hashChain.mjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "npm run test:sdk && npm run test:wallet",
+    "test:sdk": "node --test test/hashChain.test.mjs",
+    "test:wallet": "cd .. && npx hardhat test hashchain/test/wallet.hardhat.cjs"
+  },
+  "dependencies": {
+    "ethers": "^6.13.0"
+  }
+}
