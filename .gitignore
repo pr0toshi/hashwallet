@@ -1,1 +1,24 @@
+# Dependencies
 node_modules/
+
+# Hardhat build output
+artifacts/
+cache/
+coverage/
+coverage.json
+
+# Secrets. Nothing that holds a key belongs in git, encrypted or not.
+.env
+.env.*
+!.env.example
+*.keystore.json
+keystores/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Logs
+npm-debug.log*

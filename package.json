@@ -1,20 +1,75 @@
 {
-  "name": "hashchain",
+  "name": "hashwallet",
   "version": "1.0.0",
   "private": true,
-  "description": "Off-chain SDK for contracts/HashChainWallet.sol",
+  "description": "HashChainWallet: a smart contract wallet authenticated by a one-time ECDSA key chain, with its off-chain SDK",
+  "license": "MIT",
   "type": "module",
-  "main": "hashChain.mjs",
-  "exports": "./hashChain.mjs",
+  "main": "./src/hashChain.mjs",
+  "types": "./src/hashChain.d.mts",
+  "exports": {
+    ".": {
+      "types": "./src/hashChain.d.mts",
+      "default": "./src/hashChain.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "contracts/HashChainWallet.sol",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22.10"
   },
   "scripts": {
-    "test": "npm run test:sdk && npm run test:wallet",
-    "test:sdk": "node --test test/hashChain.test.mjs",
-    "test:wallet": "cd .. && npx hardhat test hashchain/test/wallet.hardhat.cjs"
+    "build": "hardhat build --build-profile production",
+    "test": "npm run test:sdk && npm run test:contracts && npm run test:scripts",
+    "test:sdk": "node --test \"test/sdk/*.test.mjs\"",
+    "test:contracts": "hardhat test",
+    "test:solidity": "hardhat test solidity",
+    "test:e2e": "hardhat test mocha",
+    "test:scripts": "node --test \"test/scripts/*.test.mjs\"",
+    "test:deep": "hardhat test solidity --test-profile deep",
+    "coverage": "hardhat test --coverage",
+    "typecheck": "tsc -p test/types",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "npm run format:check && npm run typecheck && npm test",
+    "deploy": "hardhat run scripts/deploy.js --build-profile production",
+    "chain:new": "node scripts/new-chain.js"
   },
   "dependencies": {
-    "ethers": "^6.13.0"
-  }
+    "ethers": "^6.14.0"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-ethers": "^4.2.3",
+    "@nomicfoundation/hardhat-ethers-chai-matchers": "^3.0.13",
+    "@nomicfoundation/hardhat-keystore": "^3.1.3",
+    "@nomicfoundation/hardhat-mocha": "^4.0.2",
+    "@nomicfoundation/hardhat-network-helpers": "^3.0.12",
+    "@nomicfoundation/hardhat-verify": "^3.1.5",
+    "@openzeppelin/contracts": "4.9.6",
+    "chai": "^6.2.2",
+    "forge-std": "github:foundry-rs/forge-std#v1.17.0",
+    "hardhat": "^3.24.0",
+    "mocha": "^12.0.0",
+    "prettier": "^3.10.2",
+    "prettier-plugin-solidity": "^2.5.0",
+    "typescript": "~6.0.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pr0toshi/hashwallet.git"
+  },
+  "keywords": [
+    "ethereum",
+    "smart-contract-wallet",
+    "hash-chain",
+    "one-time-signature",
+    "eip-712",
+    "ethers"
+  ]
 }
